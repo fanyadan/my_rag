@@ -1,0 +1,7 @@
+Welcome to my_rag.
+
+This directory contains sample documents for testing your local RAG database.
+
+Try:
+- ingest this directory into Qdrant
+- query for "what is this project" or "local RAG database"
