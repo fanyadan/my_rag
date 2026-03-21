@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import re
 import sys
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, List, Sequence
+from typing import Any, Iterable, List, Sequence
 
 from fastembed import TextEmbedding
 from qdrant_client import QdrantClient
@@ -20,6 +22,10 @@ from qdrant_client.models import Distance, PointStruct, VectorParams
 DEFAULT_QDRANT_URL = os.environ.get("QDRANT_URL", "http://localhost:6333")
 DEFAULT_COLLECTION = os.environ.get("QDRANT_COLLECTION", "rag_docs")
 DEFAULT_EMBED_MODEL = os.environ.get("RAG_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
+DEFAULT_FASTEMBED_CACHE_DIR = os.environ.get(
+    "FASTEMBED_CACHE_DIR",
+    str(Path.home() / ".cache" / "fastembed"),
+)
 
 
 @dataclass(frozen=True)
@@ -28,10 +34,86 @@ class IngestedChunk:
     source: str
     chunk_index: int
     text: str
+    metadata: dict[str, Any]
 
 
 def eprint(*args: object) -> None:
     print(*args, file=sys.stderr)
+
+
+def _dedupe_strs(values: Sequence[str]) -> List[str]:
+    seen: set[str] = set()
+    deduped: List[str] = []
+    for value in values:
+        item = str(value).strip()
+        if not item or item in seen:
+            continue
+        seen.add(item)
+        deduped.append(item)
+    return deduped
+
+
+def _normalize_access_identity(value: str) -> str:
+    normalized = re.sub(r"[\s\-]+", "_", value.strip().lower())
+    for suffix in ("_bot", "_agent"):
+        if normalized.endswith(suffix):
+            normalized = normalized[: -len(suffix)]
+            break
+    return normalized
+
+
+def _coerce_metadata_str_list(value: Any, *, field_name: str) -> List[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return _dedupe_strs([value])
+    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray, str)):
+        return _dedupe_strs([str(item) for item in value])
+    raise ValueError(f"metadata field '{field_name}' must be a string or a list of strings")
+
+
+def _parse_metadata_json(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        metadata = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid --metadata-json: {exc}") from exc
+    if not isinstance(metadata, dict):
+        raise ValueError("--metadata-json must decode to a JSON object")
+    return dict(metadata)
+
+
+def build_document_metadata(args: argparse.Namespace) -> dict[str, Any]:
+    metadata = _parse_metadata_json(args.metadata_json)
+
+    if args.domain:
+        metadata["domain"] = args.domain.strip()
+    if args.source_tag:
+        metadata["source"] = args.source_tag.strip()
+
+    accessible_by = _coerce_metadata_str_list(
+        metadata.get("accessible_by"),
+        field_name="accessible_by",
+    )
+    if args.accessible_by:
+        accessible_by = _dedupe_strs([*accessible_by, *args.accessible_by])
+
+    if accessible_by:
+        metadata["accessible_by"] = accessible_by
+        metadata["allowed_agents"] = _dedupe_strs(
+            [_normalize_access_identity(item) for item in accessible_by]
+        )
+    elif "allowed_agents" in metadata:
+        allowed_agents = _coerce_metadata_str_list(
+            metadata.get("allowed_agents"),
+            field_name="allowed_agents",
+        )
+        metadata["allowed_agents"] = _dedupe_strs(
+            [_normalize_access_identity(item) for item in allowed_agents]
+        )
+
+    return metadata
 
 
 def _to_vector_list(vec: object) -> List[float]:
@@ -92,7 +174,7 @@ def read_text_file(path: Path, *, max_bytes: int) -> str:
 
 def get_embedder(model_name: str) -> TextEmbedding:
     # fastembed will download the model on first use.
-    return TextEmbedding(model_name=model_name)
+    return TextEmbedding(model_name=model_name, cache_dir=DEFAULT_FASTEMBED_CACHE_DIR)
 
 
 def embed_texts(embedder: TextEmbedding, texts: Sequence[str]) -> List[List[float]]:
@@ -150,6 +232,7 @@ def build_chunks(
     overlap: int,
     max_bytes: int,
     source_root: Path | None,
+    base_metadata: dict[str, Any] | None = None,
 ) -> List[IngestedChunk]:
     text = read_text_file(source_file, max_bytes=max_bytes)
     chunks = chunk_text(text, chunk_size=chunk_size, overlap=overlap)
@@ -162,6 +245,10 @@ def build_chunks(
     else:
         source = str(source_file)
 
+    document_metadata = dict(base_metadata or {})
+    document_metadata.setdefault("source", source)
+    document_metadata.setdefault("document_path", source)
+
     out: List[IngestedChunk] = []
     for i, c in enumerate(chunks):
         out.append(
@@ -170,6 +257,7 @@ def build_chunks(
                 source=source,
                 chunk_index=i,
                 text=c,
+                metadata=dict(document_metadata),
             )
         )
     return out
@@ -194,6 +282,10 @@ def upsert_chunks(
                 "chunk_index": c.chunk_index,
                 "text": c.text,
                 "ingested_at": now,
+                "domain": c.metadata.get("domain"),
+                "accessible_by": c.metadata.get("accessible_by"),
+                "allowed_agents": c.metadata.get("allowed_agents"),
+                "metadata": c.metadata,
             },
         )
         for c, v in zip(chunks, vectors)
@@ -213,6 +305,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         return 2
 
     embedder = get_embedder(args.model)
+    ingest_metadata = build_document_metadata(args)
 
     root = Path(args.path).expanduser().resolve()
     if not root.exists():
@@ -238,6 +331,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
                 overlap=args.overlap,
                 max_bytes=args.max_bytes,
                 source_root=source_root,
+                base_metadata=ingest_metadata,
             )
         except Exception as e:
             eprint(f"Skipping {f}: {e}")
@@ -345,6 +439,23 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--batch-size", type=int, default=64)
     sp.add_argument("--max-bytes", type=int, default=5_000_000)
     sp.add_argument("--source-root", default=None, help="Store sources relative to this directory")
+    sp.add_argument("--domain", default=None, help="Metadata domain tag, e.g. news/social/stock")
+    sp.add_argument(
+        "--source-tag",
+        default=None,
+        help="Logical source label stored in metadata.source, e.g. tech_blog",
+    )
+    sp.add_argument(
+        "--accessible-by",
+        nargs="+",
+        default=None,
+        help="Agent identifiers allowed to access these docs, e.g. News_bot Social_bot",
+    )
+    sp.add_argument(
+        "--metadata-json",
+        default=None,
+        help="Additional metadata JSON object merged into every ingested document",
+    )
     sp.set_defaults(func=cmd_ingest)
 
     sp = sub.add_parser("query", help="Semantic search")

@@ -15,6 +15,10 @@ COLLECTION = os.environ.get("QDRANT_COLLECTION", "rag_docs")
 
 # MUST match what you used for ingest, otherwise dimensions won't match / results will be bad
 EMBED_MODEL = os.environ.get("RAG_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
+FASTEMBED_CACHE_DIR = os.environ.get(
+    "FASTEMBED_CACHE_DIR",
+    os.path.join(os.path.expanduser("~"), ".cache", "fastembed"),
+)
 
 # Can be either the base URL (e.g. http://localhost:11434) or a full endpoint URL (e.g. .../api/generate)
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
@@ -121,7 +125,7 @@ def _resolve_ollama_model(
 
 def retrieve(question: str, k: int = 6):
     client = QdrantClient(url=QDRANT_URL)
-    embedder = TextEmbedding(model_name=EMBED_MODEL)
+    embedder = TextEmbedding(model_name=EMBED_MODEL, cache_dir=FASTEMBED_CACHE_DIR)
 
     qvec = list(embedder.embed([question]))[0]
     resp = client.query_points(

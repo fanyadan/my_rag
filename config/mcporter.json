@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "my_rag": {
+      "command": "/opt/homebrew/Caskroom/miniforge/base/bin/python",
+      "args": [
+        "/Users/fanyadan/home_B/my_rag/rag_mcp_server.py"
+      ]
+    }
+  },
+  "imports": []
+}

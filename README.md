@@ -36,6 +36,50 @@ Notes:
 - The embedding model matters: `RAG_EMBED_MODEL` must be the same for ingest + retrieval.
 - Chunking defaults are `--chunk-size 1200` and `--overlap 200` (characters).
 
+### Metadata tags for logical isolation
+
+You can tag each ingested document with metadata and then let the MCP server enforce access control per agent.
+
+Example: ingest documents only for the news bot:
+
+```bash
+./.venv/bin/python ragdb.py ingest sample_docs \
+  --source-root sample_docs \
+  --domain news \
+  --source-tag tech_blog \
+  --accessible-by News_bot
+```
+
+Equivalent JSON-style metadata:
+
+```bash
+./.venv/bin/python ragdb.py ingest sample_docs \
+  --source-root sample_docs \
+  --metadata-json '{"domain":"news","source":"tech_blog","accessible_by":["News_bot"]}'
+```
+
+Recommended tagging patterns:
+
+- news: `--domain news --accessible-by News_bot`
+- social: `--domain social --accessible-by Social_bot`
+- stock: `--domain stock --accessible-by Stock_bot`
+
+The ingester stores the original metadata and also derives normalized access keys so MCP queries using agent roles like `news`, `social`, or `stock` only see the documents they are allowed to access.
+
+### Agent self-ingest helper
+
+For OpenClaw workspaces, use `agent_self_ingest.py` when an agent writes a new knowledge file and wants to update the RAG store immediately.
+
+Example:
+
+```bash
+/opt/homebrew/Caskroom/miniforge/base/bin/python agent_self_ingest.py \
+  --domain news \
+  --path /Users/fanyadan/.openclaw/workspace-news/knowledge/example.md
+```
+
+The helper is update-safe: before ingesting a file, it deletes older vectors for the same `metadata.document_path` + `metadata.domain`, so agents can re-run it after editing a file without accumulating duplicates.
+
 ## Query (vector search only)
 
 ```bash
@@ -71,6 +115,7 @@ Both scripts share these:
 - `QDRANT_URL` (default: `http://localhost:6333`)
 - `QDRANT_COLLECTION` (default: `rag_docs`)
 - `RAG_EMBED_MODEL` (default: `BAAI/bge-small-en-v1.5`) **must match what you used for ingest**
+- `FASTEMBED_CACHE_DIR` (default: `~/.cache/fastembed`)
 
 Ollama answering (`rag_answer.py`) additionally uses:
 - `OLLAMA_URL` (default: `http://localhost:11434`)  
