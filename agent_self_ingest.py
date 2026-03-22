@@ -17,18 +17,21 @@ import ragdb
 
 
 WORKSPACE_ROOTS = {
+    "main": Path("/Users/fanyadan/.openclaw/workspace"),
     "news": Path("/Users/fanyadan/.openclaw/workspace-news"),
     "social": Path("/Users/fanyadan/.openclaw/workspace-social"),
     "stock": Path("/Users/fanyadan/.openclaw/workspace-stock"),
 }
 
 DEFAULT_SOURCE_TAGS = {
+    "main": "workspace_main",
     "news": "workspace_news",
     "social": "workspace_social",
     "stock": "workspace_stock",
 }
 
 DEFAULT_ACCESSIBLE_BY = {
+    "main": ["all"],
     "news": ["News_bot"],
     "social": ["Social_bot"],
     "stock": ["Stock_bot"],

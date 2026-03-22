@@ -1,6 +1,5 @@
 #!/bin/sh
-
-# This helper hardcodes the current three RAG sync cron job IDs.
+# This helper hardcodes the current four RAG sync cron job IDs.
 # If those cron jobs are deleted and recreated later, update the IDs in this
 # file so pause/resume/run/remove keep targeting the correct jobs.
 
@@ -10,6 +9,7 @@ SCRIPT_NAME=$(basename "$0")
 
 job_specs() {
   cat <<'EOF'
+main 640c5671-350c-48d0-bcf3-43000d9d3b51 rag-sync-main
 news fc1698a6-b973-4bff-8a07-b82c3bc8c5b1 rag-sync-news
 social f3c8ff41-8047-4db6-ae77-aa97dfd8b9a1 rag-sync-social
 stock af079e52-0519-483d-8961-21dd46232819 rag-sync-stock
@@ -23,11 +23,11 @@ Usage: ./$SCRIPT_NAME <command>
 Commands:
   ids        Show the known RAG sync cron job ids
   list       Show the known job ids, then run 'openclaw cron list --all'
-  pause      Disable all three RAG sync cron jobs
-  resume     Enable all three RAG sync cron jobs
-  run        Enqueue all three RAG sync cron jobs now
-  run-wait   Run all three RAG sync cron jobs now and wait for each final result
-  remove     Remove all three RAG sync cron jobs
+  pause      Disable all four RAG sync cron jobs
+  resume     Enable all four RAG sync cron jobs
+  run        Enqueue all four RAG sync cron jobs now
+  run-wait   Run all four RAG sync cron jobs now and wait for each final result
+  remove     Remove all four RAG sync cron jobs
   help       Show this help text
 
 Examples:
