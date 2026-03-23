@@ -60,6 +60,8 @@ Equivalent JSON-style metadata:
 
 Recommended tagging patterns:
 
+- main/shared assistant: `--domain main` (isolated to `agent_role=main` unless you explicitly use `agent_role=all`)
+
 - news: `--domain news --accessible-by News_bot`
 - social: `--domain social --accessible-by Social_bot`
 - stock: `--domain stock --accessible-by Stock_bot`

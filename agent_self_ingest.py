@@ -31,7 +31,7 @@ DEFAULT_SOURCE_TAGS = {
 }
 
 DEFAULT_ACCESSIBLE_BY = {
-    "main": ["all"],
+    "main": [],
     "news": ["News_bot"],
     "social": ["Social_bot"],
     "stock": ["Stock_bot"],

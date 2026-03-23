@@ -101,7 +101,7 @@ def _is_authorized(payload: dict[str, Any], agent_role: str) -> bool:
     domain = _payload_domain(payload)
     if domain:
         return normalized_agent_role == domain
-
+    return False
     return True
 
 
