@@ -15,6 +15,7 @@ from typing import Any, Iterable, List, Sequence
 
 from fastembed import TextEmbedding
 from qdrant_client import QdrantClient
+from qdrant_client.http import models
 from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import Distance, PointStruct, VectorParams
 
@@ -225,29 +226,24 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
-def build_chunks(
-    source_file: Path,
+def build_text_chunks(
+    text: str,
     *,
+    source: str,
     chunk_size: int,
     overlap: int,
-    max_bytes: int,
-    source_root: Path | None,
     base_metadata: dict[str, Any] | None = None,
+    document_path: str | None = None,
 ) -> List[IngestedChunk]:
-    text = read_text_file(source_file, max_bytes=max_bytes)
     chunks = chunk_text(text, chunk_size=chunk_size, overlap=overlap)
-
-    if source_root is not None:
-        try:
-            source = str(source_file.relative_to(source_root))
-        except Exception:
-            source = str(source_file)
-    else:
-        source = str(source_file)
+    source = source.strip() or (document_path or "inline")
 
     document_metadata = dict(base_metadata or {})
     document_metadata.setdefault("source", source)
-    document_metadata.setdefault("document_path", source)
+    if document_path:
+        document_metadata["document_path"] = document_path
+    else:
+        document_metadata.setdefault("document_path", source)
 
     out: List[IngestedChunk] = []
     for i, c in enumerate(chunks):
@@ -261,6 +257,67 @@ def build_chunks(
             )
         )
     return out
+
+
+def build_chunks(
+    source_file: Path,
+    *,
+    chunk_size: int,
+    overlap: int,
+    max_bytes: int,
+    source_root: Path | None,
+    base_metadata: dict[str, Any] | None = None,
+) -> List[IngestedChunk]:
+    text = read_text_file(source_file, max_bytes=max_bytes)
+
+    if source_root is not None:
+        try:
+            source = str(source_file.relative_to(source_root))
+        except Exception:
+            source = str(source_file)
+    else:
+        source = str(source_file)
+
+    return build_text_chunks(
+        text,
+        source=source,
+        chunk_size=chunk_size,
+        overlap=overlap,
+        base_metadata=base_metadata,
+    )
+
+
+def delete_existing_document(
+    client: QdrantClient,
+    *,
+    collection: str,
+    document_path: str,
+    domain: str,
+) -> None:
+    document_path = document_path.strip()
+    domain = domain.strip()
+    if not document_path:
+        raise ValueError("document_path must be non-empty")
+    if not domain:
+        raise ValueError("domain must be non-empty")
+
+    must_conditions = [
+        models.FieldCondition(
+            key="metadata.document_path",
+            match=models.MatchValue(value=document_path),
+        ),
+        models.FieldCondition(
+            key="metadata.domain",
+            match=models.MatchValue(value=domain),
+        ),
+    ]
+    client.delete(
+        collection_name=collection,
+        points_selector=models.FilterSelector(
+            filter=models.Filter(must=must_conditions),
+        ),
+        wait=True,
+    )
 
 
 def upsert_chunks(

@@ -82,6 +82,33 @@ Example:
 
 The helper is update-safe: before ingesting a file, it deletes older vectors for the same `metadata.document_path` + `metadata.domain`, so agents can re-run it after editing a file without accumulating duplicates.
 
+### MCP ingest for Hermes/news fetchers
+
+The MCP server exposes `ingest_knowledge_base` in addition to `query_knowledge_base`.
+Hermes skills such as `rag-guarded-news-fetcher` can call it after fetching an article:
+
+```json
+{
+  "domain": "news",
+  "source_tag": "hermes_news_fetcher",
+  "documents": [
+    {
+      "document_path": "https://example.com/news/story-123",
+      "url": "https://example.com/news/story-123",
+      "title": "Example story",
+      "published_at": "2026-06-03T10:00:00Z",
+      "source_name": "Example News",
+      "content": "Full fetched article text goes here.",
+      "metadata": {
+        "fetcher": "rag-guarded-news-fetcher"
+      }
+    }
+  ]
+}
+```
+
+For `domain: "news"`, the MCP ingester defaults access to `News_bot` and also stores the normalized `allowed_agents` value that lets `agent_role: "news"` query those documents. By default, it replaces older chunks with the same `document_path` + `domain`, so use a stable canonical URL or article ID for `document_path`.
+
 ## Query (vector search only)
 
 ```bash
