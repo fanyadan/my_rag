@@ -271,11 +271,9 @@ async def get_embedding_model() -> Optional[TextEmbedding]:
         if embedding_disabled_reason is not None:
             return None
 
+        # Auto-download model if cache is missing (permanent fix)
         if not _has_cached_embedding_model():
-            embedding_disabled_reason = (
-                f"未发现本地 embedding 模型缓存（{FASTEMBED_CACHE_DIR}），改用离线关键词检索。"
-            )
-            return None
+            print(f"[my_rag] Embedding cache not found at {FASTEMBED_CACHE_DIR}, downloading model...", flush=True)
 
         try:
             embedding_model = await asyncio.to_thread(
