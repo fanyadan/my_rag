@@ -27,6 +27,7 @@ DEFAULT_FASTEMBED_CACHE_DIR = os.environ.get(
     "FASTEMBED_CACHE_DIR",
     str(Path.home() / ".cache" / "fastembed"),
 )
+DEFAULT_TEXT_EXTENSIONS = [".txt", ".md", ".markdown", ".patch", ".diff"]
 
 
 @dataclass(frozen=True)
@@ -124,11 +125,7 @@ def _to_vector_list(vec: object) -> List[float]:
     return list(vec)  # type: ignore[arg-type]
 
 
-def chunk_text(text: str, *, chunk_size: int, overlap: int) -> List[str]:
-    text = text.strip()
-    if not text:
-        return []
-
+def _validate_chunk_args(chunk_size: int, overlap: int) -> None:
     if chunk_size <= 0:
         raise ValueError("chunk_size must be > 0")
     if overlap < 0:
@@ -136,18 +133,126 @@ def chunk_text(text: str, *, chunk_size: int, overlap: int) -> List[str]:
     if overlap >= chunk_size:
         raise ValueError("overlap must be < chunk_size")
 
-    chunks: List[str] = []
-    start = 0
-    n = len(text)
 
-    while start < n:
-        end = min(n, start + chunk_size)
-        chunk = text[start:end].strip()
-        if chunk:
-            chunks.append(chunk)
-        if end >= n:
-            break
-        start = max(0, end - overlap)
+def _split_long_line(line: str, *, max_chars: int) -> List[str]:
+    parts: List[str] = []
+    remaining = line
+
+    while len(remaining) > max_chars:
+        window = remaining[:max_chars]
+        split_at = max(window.rfind(" "), window.rfind("\t"))
+        if split_at < max_chars // 2:
+            split_at = max_chars
+
+        part = remaining[:split_at].rstrip()
+        if part:
+            parts.append(part)
+        remaining = remaining[split_at:].lstrip()
+
+    if remaining.strip():
+        parts.append(remaining)
+
+    return parts
+
+
+def _split_text_units(text: str, *, max_unit_chars: int) -> List[str]:
+    units: List[str] = []
+    paragraphs = re.split(r"(\n[ \t]*\n+)", text)
+    buffer = ""
+
+    def flush_block(block: str) -> None:
+        if not block.strip():
+            return
+        if len(block) <= max_unit_chars:
+            units.append(block)
+            return
+
+        for line in block.splitlines(keepends=True):
+            if not line.strip():
+                continue
+            if len(line) <= max_unit_chars:
+                units.append(line)
+            else:
+                units.extend(_split_long_line(line, max_chars=max_unit_chars))
+
+    for part in paragraphs:
+        if not part:
+            continue
+        buffer += part
+        if re.fullmatch(r"\n[ \t]*\n+", part):
+            flush_block(buffer)
+            buffer = ""
+
+    if buffer:
+        flush_block(buffer)
+
+    return units
+
+
+def _join_unit(left: str, right: str) -> str:
+    if not left:
+        return right
+    if not right:
+        return left
+    if left.endswith((" ", "\t", "\n")) or right.startswith((" ", "\t", "\n")):
+        return left + right
+    return left + "\n" + right
+
+
+def _overlap_tail(chunk: str, *, overlap: int) -> str:
+    if overlap <= 0 or not chunk:
+        return ""
+    if len(chunk) <= overlap:
+        return chunk
+
+    window = chunk[-overlap:]
+    for separator in ("\n\n", "\n", ". ", " "):
+        index = window.find(separator)
+        if index >= 0:
+            return window[index + len(separator) :].lstrip()
+
+    return window
+
+
+def chunk_text(text: str, *, chunk_size: int, overlap: int) -> List[str]:
+    _validate_chunk_args(chunk_size, overlap)
+
+    text = text.strip()
+    if not text:
+        return []
+    if len(text) <= chunk_size:
+        return [text]
+
+    max_unit_chars = max(1, chunk_size - overlap - 1) if overlap else chunk_size
+    units = _split_text_units(text, max_unit_chars=max_unit_chars)
+    chunks: List[str] = []
+    current = ""
+
+    for unit in units:
+        if not unit.strip():
+            continue
+
+        candidate = _join_unit(current, unit)
+        if current and len(candidate) > chunk_size:
+            chunk = current.strip()
+            if chunk:
+                chunks.append(chunk)
+
+            prefix = _overlap_tail(chunk, overlap=overlap)
+            candidate = _join_unit(prefix, unit)
+            if prefix and len(candidate) > chunk_size:
+                separator_len = len(_join_unit(prefix, unit)) - len(prefix) - len(unit)
+                prefix_budget = max(0, chunk_size - len(unit) - separator_len)
+                prefix = _overlap_tail(chunk, overlap=prefix_budget)
+                candidate = _join_unit(prefix, unit)
+
+            current = candidate if len(candidate) <= chunk_size else unit
+        else:
+            current = candidate
+
+    final_chunk = current.strip()
+    if final_chunk:
+        chunks.append(final_chunk)
 
     return chunks
 
@@ -488,9 +593,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--recreate", action="store_true", help="Drop and recreate collection")
     sp.set_defaults(func=cmd_init)
 
-    sp = sub.add_parser("ingest", help="Ingest .txt/.md files into the collection")
+    sp = sub.add_parser("ingest", help="Ingest text-like files into the collection")
     sp.add_argument("path", help="File or directory to ingest")
-    sp.add_argument("--ext", nargs="+", default=[".txt", ".md", ".markdown"], help="Extensions")
+    sp.add_argument("--ext", nargs="+", default=DEFAULT_TEXT_EXTENSIONS, help="Extensions")
     sp.add_argument("--chunk-size", type=int, default=1200)
     sp.add_argument("--overlap", type=int, default=200)
     sp.add_argument("--batch-size", type=int, default=64)

@@ -82,7 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--qdrant-url", default=ragdb.DEFAULT_QDRANT_URL)
     parser.add_argument("--collection", default=ragdb.DEFAULT_COLLECTION)
     parser.add_argument("--model", default=ragdb.DEFAULT_EMBED_MODEL)
-    parser.add_argument("--ext", nargs="+", default=[".md", ".txt", ".markdown"])
+    parser.add_argument("--ext", nargs="+", default=ragdb.DEFAULT_TEXT_EXTENSIONS)
     parser.add_argument("--chunk-size", type=int, default=1200)
     parser.add_argument("--overlap", type=int, default=200)
     parser.add_argument("--max-bytes", type=int, default=5_000_000)

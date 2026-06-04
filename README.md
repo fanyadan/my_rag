@@ -34,7 +34,8 @@ Qdrant UI/REST will be on `http://localhost:6333`.
 
 Notes:
 - The embedding model matters: `RAG_EMBED_MODEL` must be the same for ingest + retrieval.
-- Chunking defaults are `--chunk-size 1200` and `--overlap 200` (characters).
+- Chunking defaults are `--chunk-size 1200` and `--overlap 200` (characters), with paragraph/line-aware boundaries.
+- Ingest defaults include `.txt`, `.md`, `.markdown`, `.patch`, and `.diff`.
 
 ### Metadata tags for logical isolation
 
