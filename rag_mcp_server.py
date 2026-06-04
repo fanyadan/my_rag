@@ -12,6 +12,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import Tool, TextContent
 from qdrant_client import QdrantClient
+from qdrant_client.http import models
 
 import ragdb
 
@@ -24,6 +25,9 @@ FASTEMBED_CACHE_DIR = Path(
 SCROLL_BATCH_SIZE = 256
 DEFAULT_INGEST_CHUNK_SIZE = int(os.environ.get("RAG_MCP_INGEST_CHUNK_SIZE", "1200"))
 DEFAULT_INGEST_OVERLAP = int(os.environ.get("RAG_MCP_INGEST_OVERLAP", "200"))
+DEFAULT_DEDUP_THRESHOLD = float(os.environ.get("RAG_MCP_DEDUP_THRESHOLD", "0.82"))
+DEDUP_SAMPLE_CHARS = int(os.environ.get("RAG_MCP_DEDUP_SAMPLE_CHARS", "600"))
+MIN_DEDUP_CHARS = int(os.environ.get("RAG_MCP_MIN_DEDUP_CHARS", "80"))
 MAX_INGEST_DOCUMENTS = int(os.environ.get("RAG_MCP_MAX_INGEST_DOCUMENTS", "50"))
 MAX_INGEST_CHARS_PER_DOCUMENT = int(
     os.environ.get("RAG_MCP_MAX_INGEST_CHARS_PER_DOCUMENT", "1000000")
@@ -321,6 +325,100 @@ async def _vector_search(query_text: str, agent_role: str, limit: int) -> list[d
             break
 
     return hits
+
+
+def _domain_query_filter(domain: str) -> models.Filter:
+    match = models.MatchValue(value=domain)
+    return models.Filter(
+        should=[
+            models.FieldCondition(key="metadata.domain", match=match),
+            models.FieldCondition(key="domain", match=match),
+        ]
+    )
+
+
+async def _embed_one_text(model: TextEmbedding, text: str) -> list[float]:
+    vectors = await asyncio.to_thread(lambda: list(model.embed([text])))
+    return _to_vector_list(vectors[0])
+
+
+async def _query_similar_points(
+    vector: list[float],
+    *,
+    domain: str,
+    threshold: float,
+    limit: int = 5,
+):
+    response = await asyncio.to_thread(
+        qdrant.query_points,
+        collection_name=COLLECTION_NAME,
+        query=vector,
+        query_filter=_domain_query_filter(domain),
+        limit=limit,
+        with_payload=True,
+        with_vectors=False,
+        score_threshold=threshold,
+    )
+    return response.points
+
+
+def _payload_document_path(payload: dict[str, Any]) -> str:
+    metadata = _payload_metadata(payload)
+    value = metadata.get("document_path") or payload.get("document_path")
+    return str(value or "").strip()
+
+
+def _same_document_path(payload: dict[str, Any], document_path: str) -> bool:
+    return bool(document_path and _payload_document_path(payload) == document_path)
+
+
+def _first_duplicate_point(points, *, document_path: str, replace_existing: bool):
+    for point in points:
+        payload = point.payload or {}
+        if replace_existing and _same_document_path(payload, document_path):
+            continue
+        return point
+    return None
+
+
+def _cosine_similarity(left: list[float], right: list[float]) -> float:
+    dot = 0.0
+    left_norm = 0.0
+    right_norm = 0.0
+    for left_value, right_value in zip(left, right):
+        dot += left_value * right_value
+        left_norm += left_value * left_value
+        right_norm += right_value * right_value
+    if left_norm == 0.0 or right_norm == 0.0:
+        return 0.0
+    return dot / ((left_norm**0.5) * (right_norm**0.5))
+
+
+def _first_batch_duplicate(
+    vector: list[float],
+    accepted_vectors: list[dict[str, Any]],
+    *,
+    document_path: str,
+    replace_existing: bool,
+    threshold: float,
+) -> dict[str, Any] | None:
+    best_match: dict[str, Any] | None = None
+    best_score = threshold
+
+    for candidate in accepted_vectors:
+        if replace_existing and candidate["document_path"] == document_path:
+            continue
+
+        score = _cosine_similarity(vector, candidate["vector"])
+        if score >= best_score:
+            best_score = score
+            best_match = {
+                "index": candidate["index"],
+                "document_path": candidate["document_path"],
+                "score": score,
+            }
+
+    return best_match
 
 
 def _tokenize(text: str) -> list[str]:
@@ -705,6 +803,77 @@ async def list_tools() -> list[Tool]:
                 "required": ["domain", "documents"],
             },
         ),
+        Tool(
+            name="ingest_knowledge_base_with_dedup",
+            description=(
+                "将文本资料写入本地 RAG 知识库，并在入库前用向量相似度检查同 domain "
+                "下是否已有近似重复内容。相似度达到 dedup_threshold 的不同文档会跳过；"
+                "相同 document_path 在 replace_existing=true 时仍会更新。"
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "domain": {
+                        "type": "string",
+                        "description": "逻辑域，例如 news/social/stock/main；新闻使用 news。",
+                    },
+                    "documents": {
+                        "type": "array",
+                        "description": "要入库的文档列表。每项需要 text、content 或 body。",
+                        "minItems": 1,
+                        "maxItems": MAX_INGEST_DOCUMENTS,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": True,
+                            "properties": {
+                                "text": {"type": "string"},
+                                "content": {"type": "string"},
+                                "body": {"type": "string"},
+                                "document_path": {"type": "string"},
+                                "id": {"type": "string"},
+                                "url": {"type": "string"},
+                                "title": {"type": "string"},
+                                "metadata": {
+                                    "type": "object",
+                                    "additionalProperties": True,
+                                },
+                            },
+                        },
+                    },
+                    "dedup_threshold": {
+                        "type": "number",
+                        "description": f"向量相似度跳过阈值，默认 {DEFAULT_DEDUP_THRESHOLD}。",
+                        "minimum": 0,
+                        "maximum": 1,
+                    },
+                    "source_tag": {
+                        "type": "string",
+                        "description": "写入 metadata.source 的来源标签，例如 hermes_news_fetcher。",
+                    },
+                    "accessible_by": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "metadata": {
+                        "type": "object",
+                        "additionalProperties": True,
+                    },
+                    "replace_existing": {
+                        "type": "boolean",
+                        "description": "默认 true；相同 document_path + domain 会更新而不是被相似度跳过。",
+                    },
+                    "chunk_size": {
+                        "type": "integer",
+                        "minimum": 1,
+                    },
+                    "overlap": {
+                        "type": "integer",
+                        "minimum": 0,
+                    },
+                },
+                "required": ["domain", "documents"],
+            },
+        ),
     ]
 
 
@@ -722,53 +891,153 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
 
 async def _handle_ingest_with_dedup(arguments: dict[str, Any]) -> list[TextContent]:
-    """带去重功能的入库处理器"""
+    """带向量相似度去重功能的入库处理器。"""
     try:
         domain = str(arguments.get("domain") or "").strip()
-        dedup_threshold = float(arguments.get("dedup_threshold", 0.82))
-        
-        # 简单去重逻辑：检查 document_path 是否已存在
+        if not domain:
+            raise ValueError("domain is required")
+
+        dedup_threshold = float(arguments.get("dedup_threshold", DEFAULT_DEDUP_THRESHOLD))
+        if dedup_threshold < 0 or dedup_threshold > 1:
+            raise ValueError("dedup_threshold must be between 0 and 1")
+
+        model = await get_embedding_model()
+        if model is None:
+            result = await _handle_ingest(arguments)
+            payload = json.loads(result[0].text)
+            payload["dedup_method"] = "disabled"
+            payload["dedup_skipped"] = 0
+            payload["dedup_threshold"] = dedup_threshold
+            payload["dedup_disabled_reason"] = (
+                embedding_disabled_reason
+                or "embedding model is unavailable; dedup was skipped"
+            )
+            return _json_text(payload)
+
         documents = _coerce_documents(arguments)
-        unique_docs = []
-        skipped = []
-        
-        for doc in documents:
-            doc_path = doc.get("document_path") or doc.get("id") or ""
-            if not doc_path:
-                unique_docs.append(doc)
+        replace_existing = bool(arguments.get("replace_existing", True))
+        unique_docs: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        dedup_errors: list[dict[str, Any]] = []
+        accepted_vectors: list[dict[str, Any]] = []
+        checked_count = 0
+
+        for index, document in enumerate(documents):
+            text = _document_text(document, index=index)
+            document_path = _document_path(document, text)
+
+            if len(text) < MIN_DEDUP_CHARS:
+                unique_docs.append(document)
                 continue
-                
-            # 简单检查：如果 replace_existing=False 且路径已存在则跳过
-            # 这里简化处理，实际可扩展为向量相似度检查
-            if arguments.get("replace_existing", True):
-                unique_docs.append(doc)
-            else:
-                # 简化版：假设已存在则跳过
-                skipped.append({"document_path": doc_path, "reason": "duplicate_path"})
+
+            checked_count += 1
+            try:
+                vector = await _embed_one_text(model, text[:DEDUP_SAMPLE_CHARS])
+                batch_match = _first_batch_duplicate(
+                    vector,
+                    accepted_vectors,
+                    document_path=document_path,
+                    replace_existing=replace_existing,
+                    threshold=dedup_threshold,
+                )
+                if batch_match is not None:
+                    skipped.append(
+                        {
+                            "index": index,
+                            "document_path": document_path,
+                            "reason": "batch_vector_similarity",
+                            "max_score": round(float(batch_match["score"]), 4),
+                            "matched_input_index": batch_match["index"],
+                            "matched_document_path": batch_match["document_path"],
+                        }
+                    )
+                    continue
+
+                points = await _query_similar_points(
+                    vector,
+                    domain=domain,
+                    threshold=dedup_threshold,
+                    limit=5,
+                )
+                duplicate = _first_duplicate_point(
+                    points,
+                    document_path=document_path,
+                    replace_existing=replace_existing,
+                )
+                if duplicate is not None:
+                    payload = duplicate.payload or {}
+                    skipped.append(
+                        {
+                            "index": index,
+                            "document_path": document_path,
+                            "reason": "vector_similarity",
+                            "max_score": round(float(duplicate.score or 0.0), 4),
+                            "matched_chunk_id": str(duplicate.id),
+                            "matched_document_path": _payload_document_path(payload)
+                            or "unknown",
+                        }
+                    )
+                    continue
+
+                unique_docs.append(document)
+                accepted_vectors.append(
+                    {
+                        "index": index,
+                        "document_path": document_path,
+                        "vector": vector,
+                    }
+                )
+            except Exception as exc:
+                dedup_errors.append(
+                    {
+                        "index": index,
+                        "document_path": document_path,
+                        "error": str(exc),
+                    }
+                )
+                unique_docs.append(document)
                 continue
-        
+
         if not unique_docs:
-            return _json_text({
+            response: dict[str, Any] = {
                 "status": "ok",
-                "ingested": 0,
-                "skipped": len(skipped),
-                "message": "All documents were duplicates"
-            })
-        
-        # 调用原有入库逻辑
+                "collection": COLLECTION_NAME,
+                "domain": domain,
+                "document_count": 0,
+                "chunk_count": 0,
+                "dedup_checked": checked_count,
+                "dedup_skipped": len(skipped),
+                "dedup_method": "vector_similarity",
+                "dedup_threshold": dedup_threshold,
+                "skipped_details": skipped,
+            }
+            if dedup_errors:
+                response["dedup_errors"] = dedup_errors
+            return _json_text(response)
+
         new_args = dict(arguments)
         new_args["documents"] = unique_docs
         result = await _handle_ingest(new_args)
-        
-        # 在结果中加入去重信息
+
         payload = json.loads(result[0].text)
+        payload["dedup_checked"] = checked_count
         payload["dedup_skipped"] = len(skipped)
+        payload["dedup_method"] = "vector_similarity"
         payload["dedup_threshold"] = dedup_threshold
-        
+        payload["skipped_details"] = skipped
+        if dedup_errors:
+            payload["dedup_errors"] = dedup_errors
+
         return _json_text(payload)
-        
-    except Exception as e:
-        return _json_text({"status": "error", "message": str(e)})
+
+    except Exception as exc:
+        return _json_text(
+            {
+                "status": "error",
+                "error": str(exc),
+                "collection": COLLECTION_NAME,
+            }
+        )
 
 async def main():
     # 使用 stdio (标准输入输出) 模式启动服务器，这是 OpenClaw 调用的标准方式
