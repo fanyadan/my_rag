@@ -323,3 +323,7 @@ OLLAMA_MODEL=llama3.1 \
 ```bash
 ./.venv/bin/python -m unittest discover tests
 ```
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).
